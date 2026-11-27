@@ -15,6 +15,10 @@ import Test.Assert (assertEqual)
 
 foreign import startup :: Effect Unit
 
+-- | Words in a listener's protocol options: ranch copies them into each of the
+-- | listener's connection supervisors and every connection process.
+foreign import protocolOptionsWords :: String -> Effect Int
+
 main :: Effect Unit
 main = void $ runTests tests
 
@@ -37,6 +41,11 @@ tests =
       result <- snd <$> Requests.testFullyLoaded fullyLoadedUrl 3001
       stopLink
       assertEqual { actual: result, expected: Just "{\"handler\":\"fullyLoadedHandler\"}" }
+    test "protocol options do not carry the route table" do
+      void $ startLink NewStyle >>= either (const $ throw "startlink failed") pure
+      words <- protocolOptionsWords "http_listener"
+      stopLink
+      assertEqual { actual: words < 256, expected: true }
     test "nested" do
       void $ startLink NestedRoutes >>= either (const $ throw "startlink failed") pure
       result <- snd <$> Requests.testFullyLoaded nestedUrl 3002

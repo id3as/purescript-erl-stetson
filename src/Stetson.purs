@@ -144,7 +144,7 @@ startClear name config@{ bindAddress, bindPort, tcpOptions: tcpOptions_ } = do
                   , ip = listenOpts.ip <|> (Just $ IpAddress $ Ip4 bindAddress)
                   }
         }
-  Cowboy.startClear (atom name) opts (protoOpts config)
+  Cowboy.startClear (atom name) opts =<< protoOpts (atom name) config
 
 -- | Start the TLS listener with the specified name
 startTls :: forall t a. String -> StetsonConfig t a -> Effect (Either Foreign Unit)
@@ -160,19 +160,16 @@ startTls name config@{ bindAddress, bindPort, tlsOptions: tlsOptions_ } = do
                   , ip = listenOpts.ip <|> (Just $ IpAddress $ Ip4 bindAddress)
                   }
         }
-  Cowboy.startTls (atom name) opts (protoOpts config)
+  Cowboy.startTls (atom name) opts =<< protoOpts (atom name) config
 
-protoOpts :: forall t a. StetsonConfig t a -> ProtocolOpts
-protoOpts config@{ streamHandlers: streamHandlers_, middlewares: middlewares_, cowboyRoutes: cowboyRoutes' } =
-  { env:
-      Just
-        ( Map.empty
-            # Cowboy.dispatch dispatch
-            # RoutingMiddleware.routes config.routes.routing { dispatch: mapping, unmatched }
-        )
-  , streamHandlers: streamHandlers_
-  , middlewares: middlewares_
-  }
+protoOpts :: forall t a. Atom -> StetsonConfig t a -> Effect ProtocolOpts
+protoOpts name config@{ streamHandlers: streamHandlers_, middlewares: middlewares_, cowboyRoutes: cowboyRoutes' } = do
+  env <- RoutingMiddleware.storeRoutes name config.routes.routing { dispatch: mapping, unmatched } (Map.empty # Cowboy.dispatch dispatch)
+  pure
+    { env: Just env
+    , streamHandlers: streamHandlers_
+    , middlewares: middlewares_
+    }
 
   where
   dispatch = Routes.compile $ singleton $ Routes.anyHost $ reverse cowboyRoutes'
@@ -226,4 +223,6 @@ protoOpts config@{ streamHandlers: streamHandlers_, middlewares: middlewares_, c
             }
 
 stop :: String -> Effect Unit
-stop name = Cowboy.stopListener (atom name)
+stop name = do
+  Cowboy.stopListener (atom name)
+  RoutingMiddleware.eraseStoredRoutes (atom name)

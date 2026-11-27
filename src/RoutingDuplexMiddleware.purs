@@ -1,4 +1,4 @@
-module RoutingDuplexMiddleware (ModuleInfo, routes, execute, ExecuteResult, UnmatchedHandler(..), Config) where
+module RoutingDuplexMiddleware (ModuleInfo, routes, storeRoutes, eraseStoredRoutes, execute, ExecuteResult, UnmatchedHandler(..), Config) where
 
 import Prelude
 import Data.Either (Either(..))
@@ -35,11 +35,34 @@ type Config a
 type ModuleInfo
   = { mod :: NativeModuleName, args :: Foreign }
 
+-- | Puts the routes themselves in the env. Ranch copies a listener's env into
+-- | each of its connection supervisors and every connection process, and a
+-- | generic route sum's closures grow with the square of its constructors, so
+-- | a large table costs megabytes per connection: prefer `storeRoutes`.
 routes :: forall t a. RouteDuplex t a -> Config a -> Env -> Env
-routes r config env = Map.insert routesKey (Foreign.unsafeToForeign (Routes r config)) env
+routes r config env = Map.insert routesKey (Foreign.unsafeToForeign (InlineRoutes (Routes r config) :: RoutesEntry t a)) env
+
+-- | Stores the routes once in persistent_term under the listener's name and
+-- | puts only that name in the env, so nothing ranch copies grows with the
+-- | table. Storing again under the same name replaces them.
+storeRoutes :: forall t a. Atom -> RouteDuplex t a -> Config a -> Env -> Effect Env
+storeRoutes name r config env = do
+  putStoredRoutes name (Foreign.unsafeToForeign (Routes r config))
+  pure $ Map.insert routesKey (Foreign.unsafeToForeign (StoredRoutes name :: RoutesEntry t a)) env
+
+-- | Drops the routes `storeRoutes` kept for a listener; call once it has stopped.
+foreign import eraseStoredRoutes :: Atom -> Effect Unit
+
+foreign import putStoredRoutes :: Atom -> Foreign -> Effect Unit
+
+foreign import getStoredRoutes :: Atom -> Effect Foreign
 
 data Routes t a
   = Routes (RouteDuplex t a) (Config a)
+
+data RoutesEntry t a
+  = InlineRoutes (Routes t a)
+  | StoredRoutes Atom
 
 foreign import cowboyRouterExecute :: Req -> Env -> Effect ExecuteResult
 
@@ -57,14 +80,15 @@ execute req env =
     $ do
         case Map.lookup routesKey env of
           Nothing -> throw "No routes"
-          Just routesConfig -> do
+          Just entry -> do
+            Routes duplex { dispatch, unmatched } <- case unsafeFromForeign entry of
+              InlineRoutes inline -> pure inline
+              StoredRoutes name -> unsafeFromForeign <$> getStoredRoutes name
             let
-              Routes routes { dispatch, unmatched } = unsafeFromForeign routesConfig
-
               pathAndQuery = case Req.qs req of
                 "" -> Req.path req
                 qs -> Req.path req <> "?" <> qs
-            case parse routes pathAndQuery of
+            case parse duplex pathAndQuery of
               Right parsedRoute -> do
                 flip uncurry2 (dispatch req parsedRoute) \req' dispatched -> case dispatched of
                   Left unmatched -> handleUnmatched unmatched
